@@ -28,7 +28,7 @@ from homeassistant.components.recorder.statistics import (
     get_metadata,
     statistics_during_period,
 )
-from homeassistant.const import UnitOfEnergy, UnitOfVolume
+from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfVolume
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
@@ -65,8 +65,10 @@ try:
     from homeassistant.components.recorder.models import StatisticMeanType
 
     _MEAN_TYPE_NONE = StatisticMeanType.NONE
+    _MEAN_TYPE_ARITHMETIC = StatisticMeanType.ARITHMETIC
 except ImportError:  # pragma: no cover — older HA core, drop-through to has_mean only
     _MEAN_TYPE_NONE = None
+    _MEAN_TYPE_ARITHMETIC = None
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,6 +127,19 @@ def statistic_id_for_series(
     if commodity in (COMMODITY_GAS, COMMODITY_WATER):
         return f"{prefix}_{commodity}_{flow_direction.lower()}"
     return f"{prefix}_{flow_direction.lower()}"
+
+
+def statistic_id_for_power(entry_id: str, usage_point_id: str, flow_direction: str) -> str:
+    """Return the statistic_id for the demand (power, W) series of one (usage point, flow).
+
+    A utility's interval-demand series (ESPI uom 38, WATTS) is an average power, not a quantity
+    to accumulate, so it gets a mean statistic of its own beside the energy sum rather than a
+    share of it. Same entry+usage-point prefix as the energy stats, so the removal purge
+    catches it.
+    """
+    return (
+        f"{DOMAIN}:{_slugify(entry_id)}_{_slugify(usage_point_id)}_{flow_direction.lower()}_power"
+    )
 
 
 def statistic_id_for_cost(entry_id: str, usage_point_id: str) -> str:
@@ -781,7 +796,12 @@ async def import_usage_statistics(
         # Keyed by (flow direction, commodity), which is what [statistic_id_for_series] keys on:
         # every series in one group lands in the same statistic and has to be accumulated as one.
         by_target: dict[tuple[str, str | None], list[MeterReadingSeries]] = {}
+        # Demand series (WATTS) are averages, not quantities: they never join an energy sum.
+        power_by_flow: dict[str, list[MeterReadingSeries]] = {}
         for series in up.series:
+            if series.reading_type.unit_of_measure == "WATTS":
+                power_by_flow.setdefault(series.reading_type.flow_direction, []).append(series)
+                continue
             if not is_interval_consumption_series(up, series):
                 _warn_once(
                     f"{entry.entry_id}:{up.usage_point_id}:{series.meter_reading_id}:cumulative",
@@ -822,6 +842,8 @@ async def import_usage_statistics(
                 report=report,
             )
             imported_any = imported or imported_any
+        for power_group in power_by_flow.values():
+            _import_power_group(hass, entry, up, power_group, utility_display_name)
         if up.series and not imported_any:
             if not any(is_interval_consumption_series(up, s) for s in up.series):
                 # Only a register this poll — its interval sibling (in this poll or an earlier
@@ -1406,6 +1428,64 @@ async def _import_series_group(
     )
     async_add_external_statistics(hass, metadata, stats)
     return True
+
+
+def _hourly_mean_power(group: list[MeterReadingSeries]) -> dict[datetime, float]:
+    """Duration-weighted mean power, in watts, of each hour a demand series covers.
+
+    Hours the readings only partly cover are left out: a mean over the part of an hour a fetch
+    window happened to include would overwrite the true one when the rest arrives. Rows are
+    upserted on (statistic_id, start), so a re-fetched hour simply restates itself.
+    """
+    weighted: dict[datetime, float] = {}
+    seconds: dict[datetime, int] = {}
+    for series in group:
+        for reading in series.readings:
+            if reading.duration_seconds <= 0:
+                continue
+            for hour, overlap, _ in _hours_spanned(reading.start, reading.duration_seconds):
+                weighted[hour] = weighted.get(hour, 0.0) + reading.value * overlap
+                seconds[hour] = seconds.get(hour, 0) + overlap
+    return {
+        hour: weighted[hour] / seconds[hour]
+        for hour in weighted
+        if seconds[hour] >= 3600 - _HOUR_COVERAGE_SLACK
+    }
+
+
+def _import_power_group(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    up: UsagePoint,
+    group: list[MeterReadingSeries],
+    utility_display_name: str,
+) -> None:
+    """Write one flow direction's demand series as an hourly mean-power statistic (W)."""
+    by_hour = _hourly_mean_power(group)
+    if not by_hour:
+        return
+    statistic_id = statistic_id_for_power(
+        entry.entry_id,
+        statistic_usage_point_id(entry, up.usage_point_id),
+        group[0].reading_type.flow_direction,
+    )
+    metadata: StatisticMetaData = {
+        "has_mean": True,
+        "has_sum": False,
+        "name": f"{_stat_display_name(utility_display_name, up, group[0])} Demand",
+        "source": DOMAIN,
+        "statistic_id": statistic_id,
+        "unit_of_measurement": UnitOfPower.WATT,
+        "unit_class": "power",
+    }
+    if _MEAN_TYPE_ARITHMETIC is not None:
+        metadata["mean_type"] = _MEAN_TYPE_ARITHMETIC
+    stats = [
+        StatisticData(start=hour, mean=mean, min=mean, max=mean)
+        for hour, mean in sorted(by_hour.items())
+    ]
+    _LOGGER.info("Importing %d mean-power rows for %s", len(stats), statistic_id)
+    async_add_external_statistics(hass, metadata, stats)
 
 
 async def _restated_rows(

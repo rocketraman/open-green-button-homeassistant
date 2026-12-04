@@ -1811,3 +1811,31 @@ async def test_republished_per_interval_cost_is_restated(hass: HomeAssistant) ->
     await import_usage_statistics(hass, entry, spread, "X")
     await async_wait_recording_done(hass)
     assert await _usage_deltas(hass, cost_id, _BLOCK_START) == [0.1, 0.25, 0.05, 0.1, 0.12]
+
+
+async def test_demand_series_imports_as_hourly_mean_power(hass: HomeAssistant) -> None:
+    """A WATTS interval series sits beside the energy sum as a mean-power statistic.
+
+    Eversource publishes 15-minute kW demand next to its kWh series. Demand is an average, not a
+    quantity, so it must not be summed into the energy statistic or dropped with a unit warning.
+    """
+    watts = _commodity_series("WATTS", commodity="ELECTRICITY_SECONDARY_METERED")
+    watts.readings[:] = [
+        UsageReading(datetime(2026, 7, 5, 5, tzinfo=UTC) + timedelta(minutes=15 * i), 900, w)
+        for i, w in enumerate([1000.0, 2000.0, 3000.0, 2000.0])
+    ] + [UsageReading(datetime(2026, 7, 5, 6, tzinfo=UTC), 900, 500.0)]  # partial hour: dropped
+    energy = MeterReadingSeries(
+        meter_reading_id="mr2",
+        reading_type=_commodity_series("WATT_HOURS").reading_type,
+        readings=[UsageReading(datetime(2026, 7, 5, 5, tzinfo=UTC), 3600, 2000.0)],
+    )
+    calls = await _import_and_collect_usage(hass, _one_usage_point(watts, energy))
+    by_id = {c.args[1]["statistic_id"]: c for c in calls}
+    power = next(c for sid, c in by_id.items() if sid.endswith("_forward_power"))
+    metadata, rows = power.args[1], power.args[2]
+    assert metadata["unit_of_measurement"] == "W"
+    assert metadata["unit_class"] == "power"
+    assert metadata["has_mean"] and not metadata["has_sum"]
+    assert [r["mean"] for r in rows] == [pytest.approx(2000.0)]
+    energy_call = next(c for sid, c in by_id.items() if sid.endswith("_forward"))
+    assert energy_call.args[2][0]["sum"] == pytest.approx(2.0)
