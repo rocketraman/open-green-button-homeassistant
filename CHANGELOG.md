@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Interval demand (a utility's kW series, such as Eversource's 15-minute readings) is now
+  imported as an hourly mean-power statistic in W, next to the energy statistic, instead of being
+  skipped with a "no HA unit mapping" warning.
+
 ### Fixed
 
 - Burlington Hydro: every other month's electricity cost included two months
