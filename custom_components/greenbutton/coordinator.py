@@ -183,6 +183,19 @@ def _write_xml_sync(path: str, data: bytes) -> None:
     os.replace(tmp, path)
 
 
+def _local_midnight_one_overlap_before(frontier: datetime) -> datetime:
+    """The local midnight (Home Assistant's time zone) `LAST_FETCHED_OVERLAP` days before the
+    local day `frontier` falls in, in UTC: where a routine poll's window starts.
+
+    Elexicon starts its day blocks at `published-min`. Asked from 23:00 local, it returns
+    23:00-to-23:00 blocks and sends the local day's last hour as a zero-duration reading stamped at
+    the next midnight, which then lands in the wrong day. The overlap is counted in local days, so a
+    23- or 25-hour day doesn't push the window back an extra day.
+    """
+    day = dt_util.as_local(frontier).date() - LAST_FETCHED_OVERLAP
+    return dt_util.start_of_local_day(day).astimezone(UTC)
+
+
 class GreenButtonCoordinator(DataUpdateCoordinator[UsageResponse]):
     """Polls /proxy/usage and writes the result to HA statistics."""
 
@@ -1770,7 +1783,8 @@ class GreenButtonCoordinator(DataUpdateCoordinator[UsageResponse]):
         server supplied in the claim response: a bounded initial import that keeps the
         utility's data-collection job and our statistics write manageable. Subsequent refreshes
         ask for the slice since the usage frontier, minus a small overlap that absorbs clock skew
-        and any late-arriving corrections.
+        and any late-arriving corrections, and always from a local midnight (see
+        [_local_midnight_one_overlap_before]).
 
         A cursor is the newest *reading* we've imported for one meter, NOT wall-clock (see
         [_advance_cursor]). Anchoring to the data frontier is load-bearing: utilities publish on a
@@ -1800,7 +1814,7 @@ class GreenButtonCoordinator(DataUpdateCoordinator[UsageResponse]):
             # usage after it is provisional, and restating it needs the bill carrying that read.
             # See CONF_METER_READ_ANCHORS.
             anchors = self._meter_read_anchors()
-            return min([*cursors.values(), *anchors.values()]) - LAST_FETCHED_OVERLAP
+            return _local_midnight_one_overlap_before(min([*cursors.values(), *anchors.values()]))
 
         # No per-meter map yet: either a brand-new entry (fall through to full history) or one
         # written before CONF_USAGE_POINT_CURSORS existed, whose entry-wide frontier still stands
@@ -1819,7 +1833,7 @@ class GreenButtonCoordinator(DataUpdateCoordinator[UsageResponse]):
                 raw,
             )
             return now - self._initial_lookback()
-        return usage_frontier - LAST_FETCHED_OVERLAP
+        return _local_midnight_one_overlap_before(usage_frontier)
 
     def _usage_point_cursors(self) -> dict[str, datetime]:
         """Per-meter cursors from entry data, dropping any entry that won't parse.

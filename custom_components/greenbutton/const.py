@@ -16,7 +16,8 @@ ATTR_CONFIG_ENTRY_ID = "config_entry_id"
 
 # How far back to overlap the window when re-fetching. Generous to absorb clock skew between
 # us and the utility, and to forgive late-arriving corrections. The statistics writer is
-# idempotent on (statistic_id, hour) so duplicates are harmless.
+# idempotent on (statistic_id, hour) so duplicates are harmless. Counted in local days: the window
+# starts at a local midnight (see [GreenButtonCoordinator._published_min]).
 LAST_FETCHED_OVERLAP = timedelta(days=1)
 
 # Entry data: when each recent successful fetch ran and how many readings it carried, oldest
@@ -133,12 +134,12 @@ CONF_INITIAL_HISTORY_SECONDS = "initial_history_seconds"
 CONF_POLL_INTERVAL_SECONDS = "poll_interval_seconds"
 
 # UTC ISO 8601 timestamp of the newest reading we've imported (the "usage frontier"). The
-# coordinator scopes each poll to `published-min = this − overlap`, so every refresh asks the
-# utility only for what's been published since last time. Absent on a new entry ⇒ first refresh
-# fetches the full initial-history window. `published-min` filters by *publication* date, so a
-# bill published late (a monthly UsageSummary, weeks after its period) is caught by an ordinary
-# poll when it appears; the cost importer distributes it over the period's already-recorded usage,
-# so no separate cost cursor is needed.
+# coordinator scopes each poll to `published-min = this − overlap`, taken back to its local
+# midnight, so every refresh asks the utility only for what's been published since last time.
+# Absent on a new entry ⇒ first refresh fetches the full initial-history window. `published-min`
+# filters by *publication* date, so a bill published late (a monthly UsageSummary, weeks after its
+# period) is caught by an ordinary poll when it appears; the cost importer distributes it over the
+# period's already-recorded usage, so no separate cost cursor is needed.
 CONF_LAST_FETCHED_AT = "last_fetched_at"
 
 # Per-meter incremental cursors: ``{usage_point_id: UTC ISO 8601 newest reading start}``.

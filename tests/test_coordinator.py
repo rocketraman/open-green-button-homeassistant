@@ -9,6 +9,8 @@ mode, when to persist rotated credentials, etc.).
 from __future__ import annotations
 
 import logging
+import zoneinfo
+from collections.abc import Generator
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,6 +21,7 @@ from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import CoreState
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.greenbutton.api import (
@@ -59,7 +62,6 @@ from custom_components.greenbutton.const import (
     DOMAIN,
     IMPORT_LOGIC_REVISION,
     INITIAL_FETCH_LOOKBACK,
-    LAST_FETCHED_OVERLAP,
     POLL_HISTORY_RETENTION,
     QUIRK_ENBRIDGE_METER_READS,
     QUIRK_INVERT_COST_IF_POSITIVE_MULTIPLIER,
@@ -1171,9 +1173,89 @@ async def test_incremental_poll_uses_one_tight_window_at_usage_frontier(
         await coordinator.async_refresh()
 
     api.fetch_usage.assert_awaited_once()  # exactly one fetch — no probe
-    assert (
-        api.fetch_usage.await_args.kwargs["published_min"] == usage_frontier - LAST_FETCHED_OVERLAP
+    # The frontier less the overlap (Jul 16 22:00 PDT), back to its local midnight (Jul 16 00:00
+    # PDT): the harness runs in US/Pacific.
+    assert api.fetch_usage.await_args.kwargs["published_min"] == datetime(
+        2026, 7, 16, 7, tzinfo=UTC
     )
+
+
+@pytest.fixture
+def toronto() -> Generator[None]:
+    original = dt_util.DEFAULT_TIME_ZONE
+    dt_util.set_default_time_zone(zoneinfo.ZoneInfo("America/Toronto"))
+    yield
+    dt_util.set_default_time_zone(original)
+
+
+async def _published_min_after_poll(hass: HomeAssistant, newest_reading: datetime) -> datetime:
+    """The `published_min` a routine poll sends when one meter's newest reading starts here."""
+    entry = _entry(hass)
+    hass.config_entries.async_update_entry(
+        entry,
+        data={
+            **entry.data,
+            CONF_LAST_FETCHED_AT: newest_reading.isoformat(),
+            CONF_USAGE_POINT_CURSORS: {"electric": newest_reading.isoformat()},
+        },
+    )
+    api = _api_returning(_empty_response())
+    coordinator = GreenButtonCoordinator(hass, api, entry)
+    with patch(
+        "custom_components.greenbutton.coordinator.import_usage_statistics",
+        new=AsyncMock(return_value={}),
+    ):
+        await coordinator._async_update_data()
+    return api.fetch_usage.await_args.kwargs["published_min"]
+
+
+async def test_window_starts_at_local_midnight_when_the_newest_reading_is_23h(
+    hass: HomeAssistant, toronto: None
+) -> None:
+    """Elexicon starts its day blocks at `published-min`.
+
+    From 23:00 local it returns 23:00-to-23:00 blocks and sends the local day's last hour as a
+    zero-duration reading stamped at the next midnight, which lands in the wrong day. So the
+    window starts at a local midnight. Newest reading Nov 9 23:00 EST → Nov 8 00:00 EST.
+    """
+    published_min = await _published_min_after_poll(hass, datetime(2026, 11, 10, 4, tzinfo=UTC))
+
+    assert published_min == datetime(2026, 11, 8, 5, tzinfo=UTC)
+
+
+async def test_window_from_a_midnight_reading_starts_one_local_day_back(
+    hass: HomeAssistant, toronto: None
+) -> None:
+    """A newest reading already on a local midnight keeps the one-day overlap, no more.
+
+    Newest reading Nov 11 00:00 EST → Nov 10 00:00 EST.
+    """
+    published_min = await _published_min_after_poll(hass, datetime(2026, 11, 11, 5, tzinfo=UTC))
+
+    assert published_min == datetime(2026, 11, 10, 5, tzinfo=UTC)
+
+
+async def test_window_on_a_clock_change_day_starts_at_that_days_own_midnight(
+    hass: HomeAssistant, toronto: None
+) -> None:
+    """Nov 1, 2026 falls back at 02:00, so its midnight is still EDT: 04:00Z, not 05:00Z.
+
+    Newest reading Nov 2 00:00 EST → one day back is Nov 1 01:00 EDT → Nov 1 00:00 EDT.
+    """
+    published_min = await _published_min_after_poll(hass, datetime(2026, 11, 2, 5, tzinfo=UTC))
+
+    assert published_min == datetime(2026, 11, 1, 4, tzinfo=UTC)
+
+
+async def test_window_from_the_midnight_after_spring_forward_starts_one_local_day_back(
+    hass: HomeAssistant, toronto: None
+) -> None:
+    """Mar 8, 2026 springs forward and has 23 hours, so 24 hours before Mar 9 00:00 EDT is
+    Mar 7 23:00 EST. The window still goes back one local day, to Mar 8 00:00 EST, not to Mar 7.
+    """
+    published_min = await _published_min_after_poll(hass, datetime(2026, 3, 9, 4, tzinfo=UTC))
+
+    assert published_min == datetime(2026, 3, 8, 5, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------------------
@@ -1770,7 +1852,10 @@ async def test_window_scopes_to_the_furthest_behind_meter(hass: HomeAssistant) -
     ):
         await coordinator._async_update_data()
 
-    assert api.fetch_usage.await_args.kwargs["published_min"] == slow - LAST_FETCHED_OVERLAP
+    # The slow cursor less the overlap (Mar 30 17:00 PDT), back to its local midnight.
+    assert api.fetch_usage.await_args.kwargs["published_min"] == datetime(
+        2026, 3, 30, 7, tzinfo=UTC
+    )
 
 
 async def test_a_silent_meter_keeps_its_cursor(hass: HomeAssistant) -> None:
@@ -1850,7 +1935,10 @@ async def test_entry_written_before_per_meter_cursors_uses_the_old_frontier(
     ):
         await coordinator._async_update_data()
 
-    assert api.fetch_usage.await_args.kwargs["published_min"] == frontier - LAST_FETCHED_OVERLAP
+    # The old frontier less the overlap (May 30 17:00 PDT), back to its local midnight.
+    assert api.fetch_usage.await_args.kwargs["published_min"] == datetime(
+        2026, 5, 30, 7, tzinfo=UTC
+    )
 
 
 async def test_unparseable_meter_cursor_is_skipped_not_fatal(hass: HomeAssistant) -> None:
@@ -1877,7 +1965,10 @@ async def test_unparseable_meter_cursor_is_skipped_not_fatal(hass: HomeAssistant
         await coordinator._async_update_data()
 
     # The surviving cursor still scopes the window — the corrupt one is simply ignored.
-    assert api.fetch_usage.await_args.kwargs["published_min"] == good - LAST_FETCHED_OVERLAP
+    # The good cursor less the overlap (May 30 17:00 PDT), back to its local midnight.
+    assert api.fetch_usage.await_args.kwargs["published_min"] == datetime(
+        2026, 5, 30, 7, tzinfo=UTC
+    )
 
 
 async def test_window_compliance_is_logged_per_meter(
@@ -2565,7 +2656,8 @@ async def test_a_billed_meter_cursor_follows_its_bills_and_the_window_its_last_a
     assert entry.data[CONF_METER_READ_ANCHORS] == {"gas": "2026-07-30T00:00:00+00:00"}
     assert (
         coordinator._published_min(datetime(2026, 10, 1, tzinfo=UTC))
-        == datetime(2026, 7, 30, tzinfo=UTC) - LAST_FETCHED_OVERLAP
+        # The anchor less the overlap (Jul 28 17:00 PDT), back to its local midnight.
+        == datetime(2026, 7, 28, 7, tzinfo=UTC)
     )
 
 
