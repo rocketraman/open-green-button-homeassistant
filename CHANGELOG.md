@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enbridge Gas: usage between two actual meter reads could be a cubic metre
   off the invoices, because it was rounded once over the whole stretch while
   Enbridge rounds each bill. It now adds up each bill's own rounded volume.
+- Elexicon: every other daily poll stored the day's last hour (23:00) at the
+  next day's 00:00 and left 23:00 empty until the following poll. The poll
+  asked for data from 23:00, and Elexicon then sends the hour before midnight
+  as a reading with no duration, stamped at midnight. Polls now always start
+  at a local midnight, for every utility, so each day arrives whole
+  ([#42](https://github.com/rocketraman/open-green-button-homeassistant/issues/42)).
 
 ## [0.3.4] - 2026-10-30
 

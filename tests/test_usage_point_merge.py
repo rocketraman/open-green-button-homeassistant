@@ -40,7 +40,6 @@ from custom_components.greenbutton.const import (
     CONF_UTILITY_NAME,
     DOMAIN,
     IMPORT_LOGIC_REVISION,
-    LAST_FETCHED_OVERLAP,
 )
 from custom_components.greenbutton.coordinator import GreenButtonCoordinator
 from custom_components.greenbutton.repairs import async_create_fix_flow
@@ -231,7 +230,9 @@ async def test_merging_continues_the_replaced_meters_statistics(hass: HomeAssist
     ]
     assert await _sums(hass, statistic_id_for_cost(entry.entry_id, "new")) == []
     published_min = coordinator.api.fetch_usage.await_args.kwargs["published_min"]
-    assert published_min == _hours(23, 1)[0] - LAST_FETCHED_OVERLAP
+    # The new meter's first hour less the overlap (Sep 12 20:00 PDT), back to its local
+    # midnight: the harness runs in US/Pacific.
+    assert published_min == datetime(2026, 9, 12, 7, tzinfo=UTC)
 
     # And only then is the replaced meter's cursor retired, so it stops pinning the window.
     assert entry.data[CONF_USAGE_POINT_CURSORS] == {"new": _hours(53, 1)[0].isoformat()}
