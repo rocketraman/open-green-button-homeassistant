@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enbridge Gas: usage between two actual meter reads could be a cubic metre
   off the invoices, because it was rounded once over the whole stretch while
   Enbridge rounds each bill. It now adds up each bill's own rounded volume.
+- Louisville Gas and Electric: usage was doubled, because the utility
+  publishes the same consumption as 15-minute and as hourly readings and both
+  were added up. Each hour now uses one of the two. Affected entries rebuild
+  their statistics automatically. Requires the Open Green Button server
+  deployed on or after this release
+  ([#47](https://github.com/rocketraman/open-green-button-homeassistant/issues/47)).
 
 ## [0.3.4] - 2026-10-30
 

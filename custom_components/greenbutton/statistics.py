@@ -19,7 +19,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
@@ -39,6 +39,7 @@ from .const import (
     CONF_USAGE_POINT_ALIASES,
     DOMAIN,
     LAST_FETCHED_OVERLAP,
+    QUIRK_DUPLICATE_INTERVAL_LENGTHS,
     QUIRK_ENBRIDGE_METER_READS,
     USAGE_POINT_REPLACED_LOOKBACK,
 )
@@ -680,6 +681,37 @@ def response_has_bill_meter_reads_in_another_unit(response: UsageResponse) -> bo
     return None if any(u is None for u in units) else False
 
 
+def response_has_duplicate_interval_lengths(response: UsageResponse) -> bool | None:
+    """Revision 11: whether [response] publishes one hour's usage at two interval lengths.
+
+    The server switching ``duplicateIntervalLengths`` on already rebuilds every entry that has
+    stored rows (the quirk set changed). This catches the entry whose quirk set was recorded by an
+    integration version that didn't yet act on it, and so rebuilt into the same doubled rows.
+
+      - **True** — under the quirk, series of clearly different length share a statistic and hour.
+      - **False** — the utility doesn't have the quirk.
+      - **None** — it does, but this poll shows only one length: wait for one that shows both.
+    """
+    if QUIRK_DUPLICATE_INTERVAL_LENGTHS not in response.quirks:
+        return False
+    for up in response.usage_points:
+        lengths: dict[tuple[str, str | None, datetime], set[int]] = {}
+        for s in up.series:
+            if not is_interval_consumption_series(up, s) or _is_superseded_by_unit(up, s):
+                continue
+            target = (s.reading_type.flow_direction, _series_commodity(up, s))
+            for r in s.readings:
+                if 0 < r.duration_seconds <= 3600:
+                    hour = _align_to_hour(r.start)
+                    lengths.setdefault((*target, hour), set()).add(r.duration_seconds)
+        if any(
+            max(found) + _HOUR_COVERAGE_SLACK >= min(found) * _PEER_RESOLUTION_FACTOR
+            for found in lengths.values()
+        ):
+            return True
+    return None
+
+
 # Recognition predicates keyed by the import-logic revision that fixed the bug. An entry stamped
 # at revision N is tested against every predicate for a revision > N — so a user who skipped a
 # release still gets each repair they're owed, in one rebuild rather than one per revision.
@@ -696,6 +728,7 @@ _IMPORT_MIGRATION_CHECKS: dict[int, Callable[[UsageResponse], bool | None]] = {
     8: response_has_bill_meter_reads,
     9: response_has_bill_total_beyond_its_itemization,
     10: response_has_bill_meter_reads_in_another_unit,
+    11: response_has_duplicate_interval_lengths,
 }
 
 
@@ -820,6 +853,7 @@ async def import_usage_statistics(
                 fresh=fresh,
                 bill_hours=bill_hours if target == bill_target else None,
                 report=report,
+                duplicate_lengths=QUIRK_DUPLICATE_INTERVAL_LENGTHS in response.quirks,
             )
             imported_any = imported or imported_any
         if up.series and not imported_any:
@@ -1263,6 +1297,7 @@ async def _import_series_group(
     fresh: bool = False,
     bill_hours: dict[datetime, float] | None = None,
     report: UsagePointImport | None = None,
+    duplicate_lengths: bool = False,
 ) -> bool:
     """Import every series of one flow direction on [up] into the single statistic they share.
 
@@ -1284,6 +1319,9 @@ async def _import_series_group(
     may also restate stored ones — that is how an estimate is replaced once an actual read
     brackets it — but only for a meter that has never published a reading that fine, whose
     stored hours can't have been measured.
+
+    [duplicate_lengths] is the server's ``duplicateIntervalLengths`` quirk: series of different
+    interval length repeat one consumption, so they aren't added — see [_hourly_totals].
     """
     statistic_id = statistic_id_for_series(
         entry.entry_id,
@@ -1340,7 +1378,9 @@ async def _import_series_group(
         (0.0, None) if fresh else await _resume_point(hass, statistic_id)
     )
 
-    by_hour, covered_seconds, measured = _hourly_totals(representable)
+    by_hour, covered_seconds, measured = _hourly_totals(
+        representable, duplicate_lengths=duplicate_lengths
+    )
     billed = (
         _apply_bill_hours(by_hour, covered_seconds, representable, bill_hours, report)
         if bill_hours
@@ -1513,20 +1553,32 @@ def has_fine_readings(up: UsagePoint) -> bool:
     return _has_fine_readings([s for s in up.series if is_interval_consumption_series(up, s)])
 
 
+class _HourPart(NamedTuple):
+    """The part of one reading that falls in one hour. See [_hourly_totals]."""
+
+    resolution: int  # the reading's length in seconds, an hour at least
+    value: float
+    start: datetime  # where in the hour it begins
+    seconds: int  # how much of the hour it covers
+    length: int  # the reading's own length in seconds
+    series: int  # which series of the group it came from
+
+
 def _hourly_totals(
     group: list[MeterReadingSeries],
+    *,
+    duplicate_lengths: bool = False,
 ) -> tuple[dict[datetime, float], dict[datetime, int], set[datetime]]:
     """Fold [group] into ``(quantity_by_hour, covered_seconds_by_hour, measured_hours)``.
 
-    Aggregating to the hour *before* accumulating is load-bearing for any utility whose feed
-    uses a sub-hourly ``intervalLength`` (15 or 30 minutes — none in scope today, but the ESPI
-    schema allows it and nothing upstream rejects it). One StatisticData row per reading would
-    emit four rows sharing the same hour-aligned ``start``; HA upserts on
-    (statistic_id, start), so three of the four are silently discarded and only the last
-    reading's cumulative total survives. That happens to land on the right number within a
-    single import, but it leaves the stored row's ``start`` at the hour boundary, which is what
-    [_resume_point] reads back — and the sub-hour readings inside that already-imported hour
-    then sail past a raw stale-window comparison on the next poll and get added a second time.
+    Aggregating to the hour *before* accumulating is load-bearing for any utility whose feed uses a
+    sub-hourly ``intervalLength`` (15 or 30 minutes; LG&E publishes 15). One StatisticData row per
+    reading would emit four rows sharing the same hour-aligned ``start``; HA upserts on
+    (statistic_id, start), so three of the four are silently discarded and only the last reading's
+    cumulative total survives. That happens to land on the right number within a single import, but
+    it leaves the stored row's ``start`` at the hour boundary, which is what [_resume_point] reads
+    back — and the sub-hour readings inside that already-imported hour then sail past a raw
+    stale-window comparison on the next poll and get added a second time.
 
     Summing per hour here makes each hour exactly one row, so the row we write and the cursor
     we later resume from describe the same unit of time.
@@ -1541,37 +1593,91 @@ def _hourly_totals(
     [_PEER_RESOLUTION_FACTOR] of the finest are its peers and add up as before — sub-hourly
     readings within an hour, or two billing periods of 29 and 31 days meeting at a boundary.
 
+    With [duplicate_lengths], series of an hour or less whose lengths differ are the same
+    consumption published twice (LG&E: 15-minute and hourly), so each hour takes one length — see
+    [_one_interval_length]. Only the server can say so: nothing in a feed tells a duplicate from
+    two channels metered at different lengths, which do add up.
+
     ``measured_hours`` are the hours whose quantity is a whole measurement: made up only of
     readings no longer than an hour, which between them cover all of it. Only those may overrule
     a value already stored ([_restated_rows]). An hour that is merely a multi-hour reading's even
     share must not replace hourly readings a previous poll imported, and an hour the fetch window
     cut part-way through would restate the stored hour down to the part it happened to carry.
     """
-    # hour → [(resolution_seconds, value, seconds_of_this_hour_covered), ...]
-    contributions: dict[datetime, list[tuple[int, float, int]]] = {}
-    for series in group:
+    contributions: dict[datetime, list[_HourPart]] = {}
+    for index, series in enumerate(group):
         for reading in series.readings:
             value = _to_ha_units(reading.value, series.reading_type)
             # Everything at or under an hour is the same resolution as far as an hourly
             # statistic can tell, and a degenerate duration is pinned to one hour anyway.
             resolution = max(reading.duration_seconds, 3600)
+            length = reading.duration_seconds if reading.duration_seconds > 0 else 3600
+            start = reading.start if reading.start.tzinfo else reading.start.replace(tzinfo=UTC)
             for hour, overlap, fraction in _hours_spanned(reading.start, reading.duration_seconds):
-                contributions.setdefault(hour, []).append((resolution, value * fraction, overlap))
+                contributions.setdefault(hour, []).append(
+                    _HourPart(
+                        resolution, value * fraction, max(start, hour), overlap, length, index
+                    )
+                )
 
     by_hour: dict[datetime, float] = {}
     covered_seconds: dict[datetime, int] = {}
     measured: set[datetime] = set()
     for hour, parts in contributions.items():
-        ceiling = min(resolution for resolution, _, _ in parts) * _PEER_RESOLUTION_FACTOR
-        kept = [part for part in parts if part[0] < ceiling]
-        by_hour[hour] = sum(value for _, value, _ in kept)
-        covered_seconds[hour] = sum(overlap for _, _, overlap in kept)
+        ceiling = min(part.resolution for part in parts) * _PEER_RESOLUTION_FACTOR
+        kept = [part for part in parts if part.resolution < ceiling]
+        if duplicate_lengths:
+            kept = _one_interval_length(kept)
+        by_hour[hour] = sum(part.value for part in kept)
+        covered_seconds[hour] = sum(part.seconds for part in kept)
         if (
-            all(resolution == 3600 for resolution, _, _ in kept)
+            all(part.resolution == 3600 for part in kept)
             and covered_seconds[hour] >= 3600 - _HOUR_COVERAGE_SLACK
         ):
             measured.add(hour)
     return by_hour, covered_seconds, measured
+
+
+def _one_interval_length(parts: list[_HourPart]) -> list[_HourPart]:
+    """The [parts] of one hour that come from series of a single interval length.
+
+    The finest length that covers the whole hour wins, else the one covering most of it, so an
+    hour with a missing quarter takes the hourly reading. Time that two readings of one length
+    both cover counts once: a repeated quarter doesn't make up for a missing one.
+
+    Only series of DIFFERENT length compete. Readings within one series always add up, and so do
+    series of similar length (history split across MeterReadings, issue #21, or two channels).
+    """
+    # A series' length in this hour is that of its shortest reading here.
+    length_of: dict[int, int] = {}
+    for part in parts:
+        length_of[part.series] = min(part.length, length_of.get(part.series, part.length))
+    # Lengths within [_PEER_RESOLUTION_FACTOR] of a class's shortest are the same length: ESPI's
+    # inclusive ends make 3599 and 3600 both "an hour".
+    classes: list[list[int]] = []
+    for length in sorted(set(length_of.values())):
+        if classes and length + _HOUR_COVERAGE_SLACK < classes[-1][0] * _PEER_RESOLUTION_FACTOR:
+            classes[-1].append(length)
+        else:
+            classes.append([length])
+    if len(classes) == 1:
+        return parts
+    candidates = [[p for p in parts if length_of[p.series] in lengths] for lengths in classes]
+    # max() keeps the first — finest — of equals.
+    return max(candidates, key=lambda c: min(_time_covered(c), 3600 - _HOUR_COVERAGE_SLACK))
+
+
+def _time_covered(parts: list[_HourPart]) -> int:
+    """Seconds of the hour that [parts] cover between them, counting any overlap once."""
+    covered = 0
+    reached: datetime | None = None
+    for part in sorted(parts, key=lambda p: p.start):
+        end = part.start + timedelta(seconds=part.seconds)
+        begin = part.start if reached is None else max(part.start, reached)
+        if end > begin:
+            covered += int((end - begin).total_seconds())
+            reached = end
+    return covered
 
 
 def _hours_spanned(start: datetime, duration_seconds: int) -> list[tuple[datetime, int, float]]:
@@ -1624,11 +1730,10 @@ def _drop_incomplete_trailing_hour(
     refuses to add its remaining intervals on the next poll, and [_restated_rows] only revises
     a stored hour from a fetch that covers the whole of it, which the next window need not.
 
-    So hold the partial hour back instead and let a later poll import it whole. Only the
-    *trailing* hour is deferred; a mid-series hour short of 3600s is a genuine gap in the feed
-    and is imported as-is. An hour with no duration information at all (0s covered) is left
-    alone rather than deferred forever. Hourly feeds — every utility in scope today — cover a
-    full 3600s per hour and never trip this.
+    So hold the partial hour back instead and let a later poll import it whole. Only the *trailing*
+    hour is deferred; a mid-series hour short of 3600s is a genuine gap in the feed and is imported
+    as-is. An hour with no duration information at all (0s covered) is left alone rather than
+    deferred forever. Hourly feeds cover a full 3600s per hour and never trip this.
 
     [_HOUR_COVERAGE_SLACK] accounts for ESPI's inclusive-end durations: a 29-day billing period
     is published as 2505599s, not 2505600, so the last hour of a spread reading lands exactly

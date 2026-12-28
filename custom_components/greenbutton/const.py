@@ -114,6 +114,10 @@ QUIRK_INTERVAL_COST_IN_THOUSANDTHS = "intervalCostInThousandths"
 # Usage comes from the meter-read lines on each UsageSummary rather than from billing-period-long
 # IntervalReadings (Enbridge Gas). See [meter_reads].
 QUIRK_ENBRIDGE_METER_READS = "enbridgeMeterReads"
+# One meter's consumption is published as two series of different interval length, 15-minute and
+# hourly, so each hour takes one length instead of their sum (LG&E, #47). See
+# [statistics._one_interval_length].
+QUIRK_DUPLICATE_INTERVAL_LENGTHS = "duplicateIntervalLengths"
 
 # The quirk set (sorted list) the entry's stored statistics were computed under. A poll that
 # arrives with a different set means those rows were scaled by rules that no longer apply, so the
@@ -374,7 +378,12 @@ CONF_IMPORT_LOGIC_REVISION = "import_logic_revision"
 #       each bill's "Usage (unadjusted)", which is always cubic metres. Recognized from bills
 #       whose usage per register unit is nearer 2.83 than 1; a meter in cubic metres is stamped
 #       forward untouched.
-IMPORT_LOGIC_REVISION = 10
+#  11 — one consumption published at two interval lengths (`duplicateIntervalLengths`) was added
+#       together, doubling LG&E's usage. The quirk-set change alone already rebuilds an entry; as
+#       with revision 8, this catches one that recorded the quirk on an integration version that
+#       ignored it. Recognized from a poll carrying both lengths for one hour under the quirk.
+#       (issue #47)
+IMPORT_LOGIC_REVISION = 11
 
 # Customer-data fields, fetched once from the ESPI RetailCustomer feed and folded into the entry
 # title so two accounts at the same utility are distinguishable (see
