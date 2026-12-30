@@ -170,14 +170,22 @@ UOM_CURRENCY = 80
 #
 # "total amount due" is Burlington's grand-total subtotal; "amount due" is Elexicon's (same
 # role, different wording) — both must be excluded or the itemized sum double-counts the bill.
-_NON_CHARGE_NOTES = frozenset(
-    {
-        "balance forward",
-        "payments received",
-        "new charges this period",
-        "total amount due",
-        "amount due",
-    }
+#
+# The remaining subtotals state the pre-tax total of the bill's real charges as their own line,
+# beside those charges: Oakville Hydro (London Hydro platform) sends "Total Electricity Charges"
+# — consumption, delivery and regulatory added up — and counting it doubles every bill.
+_ITEMIZED_SUBTOTAL_NOTES = frozenset({"total electricity charges"})
+_NON_CHARGE_NOTES = (
+    frozenset(
+        {
+            "balance forward",
+            "payments received",
+            "new charges this period",
+            "total amount due",
+            "amount due",
+        }
+    )
+    | _ITEMIZED_SUBTOTAL_NOTES
 )
 
 
@@ -245,8 +253,8 @@ class CostDetail:
           - **Real charges** — Off/Mid/On-Peak energy, Delivery, Regulatory, tax, rebates.
           - **Running-balance bookkeeping** — "Balance Forward" / "Payments Received". These
             are prior-invoice carry-over, not this period's consumption.
-          - **Subtotals** — "New Charges This Period" / "Total Amount Due", which *already*
-            aggregate the real charge lines.
+          - **Subtotals** — "New Charges This Period" / "Total Amount Due" / "Amount Due" /
+            "Total Electricity Charges", which *already* aggregate the real charge lines.
 
         Summing everything indiscriminately is what inflates a bill ~3× (the charges, plus
         the New-Charges subtotal that equals them, plus the Total-Amount-Due subtotal that
@@ -352,6 +360,19 @@ class BillingSummary:
         """Whether [superseded_bill_total] differs from the itemized charges [total_cost] uses."""
         bill = self.superseded_bill_total
         return bill is not None and not math.isclose(bill, self._itemized_charges, abs_tol=0.005)
+
+    @property
+    def has_itemized_subtotal(self) -> bool:
+        """Whether the detail list states a subtotal line beside the charges it totals.
+
+        The revision-11 signal: "Total Electricity Charges" is the sum of Oakville Hydro's
+        real charges, stated as its own line, and releases before revision 11 summed it along
+        with them, doubling every bill of such a feed. See [CostDetail.is_period_charge].
+        """
+        return any(
+            d.amount_raw != 0 and d.normalized_note in _ITEMIZED_SUBTOTAL_NOTES
+            for d in self.cost_details
+        )
 
     @property
     def _itemized_charges(self) -> float:

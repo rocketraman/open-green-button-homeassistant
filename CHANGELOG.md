@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Oakville Hydro: every bill's cost included its "Total Electricity Charges"
+  subtotal line on top of the charges that line already totals, so the cost
+  statistic was about double the bill. A bill's subtotal line is now excluded
+  from its itemized charges, like "Amount Due". Affected entries rebuild
+  their statistics automatically once a poll carries a bill that states the
+  line; an account whose feed stopped sending it (Oakville's September 2026
+  bills did) needs the Rebuild statistics action once.
 - Burlington Hydro: every other month's electricity cost included two months
   of Halton Region water, which Burlington bills on the same bill without a
   line item for it, roughly doubling those months. A bill is now priced from

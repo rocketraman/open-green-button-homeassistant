@@ -148,8 +148,128 @@ def test_is_period_charge_classifies_line_items() -> None:
     # Elexicon's grand-total subtotal is worded "Amount Due" (Burlington's is "Total Amount
     # Due"); both must be excluded or the itemized sum double-counts the bill.
     assert not _detail("Amount Due", 1).is_period_charge
+    # Oakville Hydro states its pre-tax total of the bill's real charges as its own line.
+    assert not _detail("Total Electricity Charges", 1).is_period_charge
     # Matching is case- and whitespace-insensitive.
     assert not _detail("  TOTAL  AMOUNT   DUE ", 1).is_period_charge
+    assert not _detail("  TOTAL  ELECTRICITY   CHARGES ", 1).is_period_charge
+
+
+# --- Oakville Hydro (London Hydro platform): "Total Electricity Charges" subtotal ------------
+#
+# Every bill's detail list states the pre-tax total of its real charges as its own line,
+# "Total Electricity Charges" — consumption, Delivery and Regulatory Charges added up — beside
+# the lines it totals. "Amount Due" is the post-tax, post-rebate total (H.S.T. is 13% of the
+# subtotal; the Ontario Electricity Rebate is applied after). An itemized sum that counts the
+# subtotal line doubles every bill: the charges, then the subtotal that equals them again.
+# Structure from a real feed (the August 2026 bill); amounts are synthetic.
+_OAKVILLE_USAGE_SUMMARY_XML = """
+<UsageSummary xmlns="http://naesb.org/espi">
+  <billingPeriod>
+    <duration>2505600</duration>
+    <start>1784520000</start>
+  </billingPeriod>
+  <billLastPeriod>0</billLastPeriod>
+  <billToDate>0</billToDate>
+  <costAdditionalLastPeriod>0</costAdditionalLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>5000000</amount>
+    <note>On Peak-Summer</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>4000000</amount>
+    <note>Mid Peak-Summer</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>10000000</amount>
+    <note>Off Peak-Summer</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>8000000</amount>
+    <note>Delivery</note>
+    <itemKind>4</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>1000000</amount>
+    <note>Regulatory Charges</note>
+    <itemKind>4</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>3640000</amount>
+    <note>H.S.T. # 869177972</note>
+    <itemKind>5</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>-5000000</amount>
+    <note>Ontario Electricity Rebate</note>
+    <itemKind>8</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>26640000</amount>
+    <note>Amount Due</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>28000000</amount>
+    <note>Total Electricity Charges</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <costAdditionalDetailLastPeriod>
+    <amount>0</amount>
+    <note>Current Meter Read</note>
+    <itemKind>10</itemKind>
+    <unitCost>0</unitCost>
+  </costAdditionalDetailLastPeriod>
+  <currency>124</currency>
+</UsageSummary>
+"""
+
+
+def _parse_oakville_summary() -> BillingSummary:
+    summary = espi._parse_usage_summary(_xml_fromstring(_OAKVILLE_USAGE_SUMMARY_XML))
+    assert summary is not None
+    return summary
+
+
+def test_oakville_total_cost_excludes_the_total_electricity_charges_subtotal() -> None:
+    """total_cost is the billed $266.40, not $546.40 (the charges plus their own subtotal)."""
+    summary = _parse_oakville_summary()
+    assert round(summary.total_cost, 2) == 266.40
+    # The bug's wrong answer: the charges plus their own subtotal line.
+    assert round(summary.total_cost, 2) != 266.40 + 280.00
+    assert not next(
+        d for d in summary.cost_details if d.note == "Total Electricity Charges"
+    ).is_period_charge
+
+
+def test_oakville_subtotal_is_the_revision_11_signal() -> None:
+    """A bill stating the subtotal shows the old sum priced it wrong; other feeds can't tell."""
+    oakville = _parse_oakville_summary()
+    clean = _summary(_BURLINGTON_CLEAN_MONTH)
+
+    def response(*bills: BillingSummary) -> UsageResponse:
+        up = UsagePoint(
+            usage_point_id="up", service_kind="ELECTRICITY", series=[], summaries=list(bills)
+        )
+        return UsageResponse(updated=None, usage_points=[up], new_credentials=None)
+
+    assert response_needs_import_migration(response(oakville), 10) is True
+    assert response_needs_import_migration(response(clean), 10) is False
+    assert response_needs_import_migration(response(), 10) is None
+    assert oakville.has_itemized_subtotal
+    assert not clean.has_itemized_subtotal
 
 
 # --- Elexicon / savagedata per-line-scaled encoding -------------------------------------------
