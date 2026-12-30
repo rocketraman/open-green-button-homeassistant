@@ -680,6 +680,31 @@ def response_has_bill_meter_reads_in_another_unit(response: UsageResponse) -> bo
     return None if any(u is None for u in units) else False
 
 
+def response_has_itemized_subtotal(response: UsageResponse) -> bool | None:
+    """Revision 11: whether [response] carries a bill that states a subtotal beside its charges.
+
+    Oakville Hydro's UsageSummary lists "Total Electricity Charges" — the sum of its
+    consumption, delivery and regulatory lines — as its own line. Releases before revision 11
+    summed it with the charges it totals, roughly doubling every bill of that feed.
+
+      - **True** — a bill in the poll carries a non-zero such subtotal
+        ([BillingSummary.has_itemized_subtotal]).
+      - **False** — the poll carries bills and none states one, or every usage point itemizes
+        per-interval ``<cost>`` and never ran the summary path.
+      - **None** — no bills in the poll and no per-interval cost: wait, as for revision 3. An
+        incremental poll rarely carries a bill, and stamping an entry unaffected on a poll that
+        saw none would close the repair on no evidence.
+    """
+    verdicts: list[bool | None] = []
+    for up in response.usage_points:
+        if any(s.has_itemized_subtotal for s in up.summaries):
+            return True
+        verdicts.append(False if up.summaries or _has_interval_cost(up) else None)
+    if verdicts and all(v is False for v in verdicts):
+        return False
+    return None
+
+
 # Recognition predicates keyed by the import-logic revision that fixed the bug. An entry stamped
 # at revision N is tested against every predicate for a revision > N — so a user who skipped a
 # release still gets each repair they're owed, in one rebuild rather than one per revision.
@@ -696,6 +721,7 @@ _IMPORT_MIGRATION_CHECKS: dict[int, Callable[[UsageResponse], bool | None]] = {
     8: response_has_bill_meter_reads,
     9: response_has_bill_total_beyond_its_itemization,
     10: response_has_bill_meter_reads_in_another_unit,
+    11: response_has_itemized_subtotal,
 }
 
 

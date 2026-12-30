@@ -374,7 +374,12 @@ CONF_IMPORT_LOGIC_REVISION = "import_logic_revision"
 #       each bill's "Usage (unadjusted)", which is always cubic metres. Recognized from bills
 #       whose usage per register unit is nearer 2.83 than 1; a meter in cubic metres is stamped
 #       forward untouched.
-IMPORT_LOGIC_REVISION = 10
+#  11 — "Total Electricity Charges", the pre-tax subtotal of an Oakville Hydro (London Hydro
+#       platform) bill's consumption, delivery and regulatory lines, was summed along with the
+#       charges it totals, so every bill cost roughly double. Subtotals stating a period's
+#       charges are now excluded like "Amount Due". Recognized from a bill in the poll carrying
+#       such a line; bills that state none are stamped forward untouched.
+IMPORT_LOGIC_REVISION = 11
 
 # Customer-data fields, fetched once from the ESPI RetailCustomer feed and folded into the entry
 # title so two accounts at the same utility are distinguishable (see
