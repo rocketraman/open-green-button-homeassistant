@@ -418,10 +418,14 @@ def _classify_entry(
             reading_type_id=_related_id(entry, "espi-entry/ReadingType", "ReadingType"),
         )
     elif payload.tag == _TAG_INTERVAL_BLOCK:
-        mr_id_from_up = _id_from(_link(entry, rel="up"), "MeterReading")
+        # UtilityAPI (Eversource MA) links up to the flat IntervalBlock collection.
+        # In that case only the related MeterReading link identifies the parent.
+        mr_id = _id_from(_link(entry, rel="up"), "MeterReading") or _related_id(
+            entry, "espi-entry/MeterReading", "MeterReading"
+        )
         interval_blocks.append(
             _RawIntervalBlock(
-                meter_reading_id=mr_id_from_up,
+                meter_reading_id=mr_id,
                 readings=list(_parse_interval_readings(payload, interval_cost_scale)),
             )
         )
