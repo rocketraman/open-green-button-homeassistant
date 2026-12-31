@@ -509,3 +509,20 @@ def test_the_cost_quirk_leaves_reading_multipliers_alone() -> None:
     _updated, usage_points = parse_usage_feed(feed, invert_cost_if_positive_multiplier=True)
     hourly = next(s for s in usage_points[0].series if s.meter_reading_id == "MR_HOURLY")
     assert hourly.reading_type.power_of_ten_multiplier == 3
+
+
+def test_flat_interval_block_uses_related_meter_reading() -> None:
+    """Eversource's up link names only the collection. The related link identifies the meter."""
+    feed = _MIXED_ACCUMULATION_FEED.replace(
+        b'https://mh/UsagePoint/UP1/MeterReading/MR_HOURLY/IntervalBlock/IB1',
+        b'https://mh/IntervalBlock/IB1',
+    ).replace(
+        b'href="https://mh/UsagePoint/UP1/MeterReading/MR_HOURLY/IntervalBlock"/>',
+        b'href="https://mh/IntervalBlock"/>'
+        b'<link rel="related" type="espi-entry/MeterReading" href="https://mh/MeterReading/MR_HOURLY"/>',
+    )
+    _, points = parse_usage_feed(feed)
+    assert {s.meter_reading_id: [r.value for r in s.readings] for s in points[0].series} == {
+        "MR_HOURLY": [1000.0, 1500.0],
+        "MR_REGISTER": [9_876_543.0],
+    }
