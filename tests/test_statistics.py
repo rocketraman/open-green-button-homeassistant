@@ -1811,3 +1811,66 @@ async def test_republished_per_interval_cost_is_restated(hass: HomeAssistant) ->
     await import_usage_statistics(hass, entry, spread, "X")
     await async_wait_recording_done(hass)
     assert await _usage_deltas(hass, cost_id, _BLOCK_START) == [0.1, 0.25, 0.05, 0.1, 0.12]
+
+
+async def test_reported_demand_and_energy_derived_power(hass: HomeAssistant) -> None:
+    """Variable-length intervals, with a demand value above the interval average."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    later = start + timedelta(minutes=15)
+    energy = _series(
+        "DELTA_DATA", readings=[UsageReading(start, 900, 250), UsageReading(later, 2700, 1500)]
+    )
+    demand = _series(
+        "LATCHING_QUANTITY",
+        meter_reading_id="mr2",
+        unit="WATTS",
+        readings=[UsageReading(later, 2700, 3000), UsageReading(start, 900, 1000)],
+    )
+    response = _one_usage_point(energy, demand)
+    assert not response_has_series_sharing_a_statistic(response)
+    entry = MagicMock(entry_id="test")
+    for _ in range(2):
+        await import_usage_statistics(hass, entry, response, "Utility", fresh=True)
+        await async_flush_recorder(hass)
+    base = statistic_id_for_series("test", "up1", "FORWARD")
+    power, reported = base + "_power", base + "_demand"
+    saved = await hass.async_add_executor_job(
+        statistics_during_period,
+        hass,
+        start,
+        start + timedelta(hours=1),
+        {base, power, reported},
+        "hour",
+        None,
+        {"mean", "min", "max", "sum"},
+    )
+    assert saved[base][0]["sum"] == pytest.approx(1.75)
+    for key, values in ((power, (1000, 1750, 2000)), (reported, (1000, 2500, 3000))):
+        (row,) = saved[key]
+        assert (row["min"], row["mean"], row["max"]) == values
+        assert row.get("sum") is None
+
+
+@pytest.mark.parametrize("offsets", [(0, 15, 30), (0, 15, 15, 45), (0, 15, 30, 45, 45)])
+async def test_invalid_demand_coverage(hass: HomeAssistant, offsets: tuple[int, ...]) -> None:
+    """A partial or overlapping refresh must not replace a complete demand hour."""
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    demand = _series(
+        "LATCHING_QUANTITY",
+        unit="WATTS",
+        readings=[UsageReading(start + timedelta(minutes=m), 900, 1500) for m in offsets],
+    )
+    energy = _series("DELTA_DATA", readings=_hourly(start, 1))
+    calls = await _import_and_collect_usage(hass, _one_usage_point(demand, energy))
+    assert [c.args[1]["statistic_id"].split("_")[-1] for c in calls] == ["forward", "power"]
+
+
+async def test_demand_does_not_create_energy_or_borrow_another_flow(hass: HomeAssistant) -> None:
+    demand = _series("LATCHING_QUANTITY", unit="WATTS")
+    export = _series("DELTA_DATA", flow_direction="REVERSE")
+    calls = await _import_and_collect_usage(hass, _one_usage_point(demand, export))
+    base = statistic_id_for_series("01TESTENTRY", "up1", "FORWARD")
+    assert {c.args[1]["statistic_id"] for c in calls} == {
+        base + "_demand",
+        statistic_id_for_series("01TESTENTRY", "up1", "REVERSE"),
+    }
