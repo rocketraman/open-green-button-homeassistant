@@ -28,7 +28,7 @@ from homeassistant.components.recorder.statistics import (
     get_metadata,
     statistics_during_period,
 )
-from homeassistant.const import UnitOfEnergy, UnitOfVolume
+from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfVolume
 from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
@@ -489,6 +489,7 @@ def response_has_series_sharing_a_statistic(response: UsageResponse) -> bool:
             (s.reading_type.flow_direction, _series_commodity(up, s))
             for s in up.series
             if s.readings
+            and s.reading_type.unit_of_measure != "WATTS"
             and is_interval_consumption_series(up, s)
             and not _is_superseded_by_unit(up, s)
         ]
@@ -517,7 +518,7 @@ async def async_stored_usage_shows_resets(
     usage_ids = {
         statistic_id
         for statistic_id in await _async_statistic_ids_for_entry(hass, entry_id)
-        if not statistic_id.endswith("_cost")
+        if not statistic_id.endswith(("_cost", "_power", "_demand"))
     }
     if not usage_ids:
         return False
@@ -745,6 +746,84 @@ class UsagePointImport:
     restated_from: datetime | None = None
 
 
+def _hourly_power(group: list[MeterReadingSeries]) -> list[StatisticData]:
+    """Summarize complete UTC hours of interval Wh or reported W, never mixing units.
+
+    For Wh, the sample is average W over the interval. For W, keep the utility's
+    samples as reported: a latching quantity need not be an average. Do not spread
+    peaks across hour boundaries or infer power from multi-hour billing totals.
+    """
+    hours: dict[datetime, list[tuple[datetime, int, float]]] = {}
+    for series in group:
+        energy = series.reading_type.unit_of_measure == "WATT_HOURS"
+        for reading in series.readings:
+            seconds = reading.duration_seconds
+            if not 0 < seconds <= 3600:
+                continue
+            start = reading.start
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=UTC)
+            start = start.astimezone(UTC)
+            hour = _align_to_hour(start)
+            watts = reading.value * 3600 / seconds if energy else reading.value
+            hours.setdefault(hour, []).append((start, seconds, watts))
+
+    rows: list[StatisticData] = []
+    for hour, samples in sorted(hours.items()):
+        cursor = hour
+        weighted = 0.0
+        values: list[float] = []
+        for start, seconds, watts in sorted(samples):
+            # Counting seconds alone lets an overlap conceal a gap.
+            if start != cursor or not math.isfinite(watts):
+                break
+            cursor += timedelta(seconds=seconds)
+            weighted += watts * seconds
+            values.append(watts)
+        else:
+            if cursor == hour + timedelta(hours=1):
+                rows.append(
+                    StatisticData(
+                        start=hour, mean=weighted / 3600, min=min(values), max=max(values)
+                    )
+                )
+    return rows
+
+
+def _import_power(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    up: UsagePoint,
+    group: list[MeterReadingSeries],
+    utility_display_name: str,
+) -> None:
+    """Upsert one meter and flow's power or demand independently of the energy sum."""
+    rows = _hourly_power(group)
+    if not rows:
+        return
+    series = group[0]
+    base = statistic_id_for_series(
+        entry.entry_id,
+        statistic_usage_point_id(entry, up.usage_point_id),
+        series.reading_type.flow_direction,
+    )
+    demand = series.reading_type.unit_of_measure == "WATTS"
+    suffix, label = ("demand", "Reported demand") if demand else ("power", "Average power")
+    metadata: StatisticMetaData = {
+        "has_sum": False,
+        "name": f"{_stat_display_name(utility_display_name, up, series)} {label}",
+        "source": DOMAIN,
+        "statistic_id": f"{base}_{suffix}",
+        "unit_of_measurement": UnitOfPower.WATT,
+        "unit_class": "power",
+    }
+    if _MEAN_TYPE_NONE is None:
+        metadata["has_mean"] = True
+    else:
+        metadata["mean_type"] = StatisticMeanType.ARITHMETIC
+    async_add_external_statistics(hass, metadata, rows)
+
+
 async def import_usage_statistics(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -781,7 +860,11 @@ async def import_usage_statistics(
         # Keyed by (flow direction, commodity), which is what [statistic_id_for_series] keys on:
         # every series in one group lands in the same statistic and has to be accumulated as one.
         by_target: dict[tuple[str, str | None], list[MeterReadingSeries]] = {}
+        demand: dict[str, list[MeterReadingSeries]] = {}
         for series in up.series:
+            if series.reading_type.unit_of_measure == "WATTS":
+                demand.setdefault(series.reading_type.flow_direction, []).append(series)
+                continue
             if not is_interval_consumption_series(up, series):
                 _warn_once(
                     f"{entry.entry_id}:{up.usage_point_id}:{series.meter_reading_id}:cumulative",
@@ -822,6 +905,18 @@ async def import_usage_statistics(
                 report=report,
             )
             imported_any = imported or imported_any
+        for flow, samples in demand.items():
+            _import_power(hass, entry, up, samples, utility_display_name)
+            energy = [
+                s
+                for (direction, commodity), group in by_target.items()
+                if direction == flow and commodity in (None, COMMODITY_ELECTRICITY)
+                for s in group
+                if s.reading_type.unit_of_measure == "WATT_HOURS"
+                and s.reading_type.accumulation_behaviour == "DELTA_DATA"
+            ]
+            if energy:
+                _import_power(hass, entry, up, energy, utility_display_name)
         if up.series and not imported_any:
             if not any(is_interval_consumption_series(up, s) for s in up.series):
                 # Only a register this poll — its interval sibling (in this poll or an earlier
@@ -1022,6 +1117,7 @@ def is_interval_consumption_series(up: UsagePoint, series: MeterReadingSeries) -
         return False
     return not any(
         other.reading_type.accumulation_behaviour not in _CUMULATIVE_ACCUMULATION
+        and other.reading_type.unit_of_measure != "WATTS"
         and other.reading_type.flow_direction == flow
         for other in up.series
     )
@@ -1037,6 +1133,7 @@ def interval_flows(up: UsagePoint) -> set[str]:
         s.reading_type.flow_direction
         for s in up.series
         if s.reading_type.accumulation_behaviour not in _CUMULATIVE_ACCUMULATION
+        and s.reading_type.unit_of_measure != "WATTS"
     }
 
 
@@ -1119,7 +1216,9 @@ def _forward_interval_series(up: UsagePoint) -> list[MeterReadingSeries]:
     return [
         s
         for s in up.series
-        if s.reading_type.flow_direction == "FORWARD" and is_interval_consumption_series(up, s)
+        if s.reading_type.flow_direction == "FORWARD"
+        and s.reading_type.unit_of_measure != "WATTS"
+        and is_interval_consumption_series(up, s)
     ]
 
 

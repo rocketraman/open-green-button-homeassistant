@@ -35,6 +35,22 @@ The integration writes hourly consumption data into the HA Energy dashboard's lo
 
 Gas and water meters on the same account are imported too, each as its own statistic — add them under **Gas consumption** and **Water consumption** in the Energy dashboard. Gas billed in therms or BTU is stored as kWh, since Home Assistant has no therm unit; volumes keep your utility's unit (ft³, m³, gal, L). This only works where the utility includes them in its Green Button feed, and not all do — for example, utilities served by London Hydro [provide electricity only](https://github.com/rocketraman/open-green-button#water-data), even if they bill you for water.
 
+### Average power and reported demand
+
+For a meter that publishes interval demand in watts, a Statistics graph card can
+show two series for each flow direction:
+
+- **Average power** (`_power`) comes from matching interval energy in Wh
+  (`DELTA_DATA`). Its hourly mean is the energy used in that hour divided by one hour.
+- **Reported demand** (`_demand`) preserves the utility's watt readings. Select
+  **Max** for the highest reported value in an hour. The mean of those values can
+  differ from average power. The utility determines what each reading represents.
+
+Both series store the lowest, highest and duration-weighted mean of the interval
+values in W. Each needs complete, non-overlapping intervals within the hour.
+Neither adds to your kWh total. Existing installations get these statistics for
+hours fetched after the update. See the rebuild instructions below for older data.
+
 ### If there's nothing to pick in the Energy dashboard yet
 
 Right after setup, **Settings → Dashboards → Energy** may say *no statistics available* when you try to add the account. That usually means your utility hasn't sent any data yet — plenty of them only start assembling your history once you authorize, which can take from a minute to a few hours. Until the first reading arrives there is nothing to put in the dashboard, so there is nothing to pick.
